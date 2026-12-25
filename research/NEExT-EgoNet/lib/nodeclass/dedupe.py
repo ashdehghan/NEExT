@@ -10,8 +10,14 @@ number their internal nodes by sorted original id, identical member sets
 produce identical feature blocks, so the replication is exact. The
 embedding stage is NOT deduped on purpose: the approximate-Wasserstein
 vectorizer fits a joint basis over all bags, so it must see the same bag
-multiset as the naive path — feature-stage dedupe keeps the whole pipeline
-bit-identical to the naive computation.
+multiset as the naive path.
+
+Standardisation is not deduped either. The naive path z-scores local features
+over every member row of every bag, so a member set shared by many bags counts
+once per bag. Both helpers therefore compute raw values on the unique member
+sets, replicate them, and standardise once over all bag rows. (Before
+2026-12-24 the scaler was fit on the unique bags only, and per batch in
+`khop_features_batched`; audit 2026-10-27, F5.)
 """
 
 from collections import defaultdict
@@ -34,13 +40,27 @@ def member_set_groups(egonets) -> dict:
     return dict(groups)
 
 
+def _raw_kwargs(feature_kwargs: dict) -> "tuple[dict, bool]":
+    """(kwargs for an unnormalised pass, whether to standardise afterwards).
+
+    Only local features are standardised over bag rows. Global-scope features
+    are standardised on the source graph before projection, so they keep their
+    own normalisation and are never rescaled here.
+    """
+    if feature_kwargs.get("feature_scope", "local") != "local":
+        return dict(feature_kwargs), False
+    return {**feature_kwargs, "normalize_features": False}, feature_kwargs.get("normalize_features", True)
+
+
 def dedupe_node_features(nxt, egonets, **feature_kwargs):
     """compute_node_features with duplicate bags computed once.
 
-    Exact: returns the same Features content as calling
-    nxt.compute_node_features(egonets, **feature_kwargs) directly, but the
-    per-bag feature pass runs only on unique member sets.
+    Returns the same Features content as calling
+    nxt.compute_node_features(egonets, **feature_kwargs) directly (up to
+    floating-point rounding), but the per-bag feature pass runs only on unique
+    member sets.
     """
+    raw_kwargs, standardise = _raw_kwargs(feature_kwargs)
     groups = member_set_groups(egonets)
     n_dupes = len(egonets.graphs) - len(groups)
     if n_dupes == 0:
@@ -55,7 +75,7 @@ def dedupe_node_features(nxt, egonets, **feature_kwargs):
             },
         }
     )
-    feats = nxt.compute_node_features(rep_collection, **feature_kwargs)
+    feats = nxt.compute_node_features(rep_collection, **raw_kwargs)
     fdf = feats.features_df
 
     parts = [fdf]
@@ -66,6 +86,8 @@ def dedupe_node_features(nxt, egonets, **feature_kwargs):
                 parts.append(block.assign(graph_id=gid))
     full = pd.concat(parts, ignore_index=True).sort_values(["graph_id", "node_id"]).reset_index(drop=True)
     feats.features_df = full
+    if standardise:
+        feats.normalize("StandardScaler")
     return feats
 
 
@@ -98,6 +120,8 @@ def khop_features_batched(
     """
     from .bags import build_node_bags
 
+    raw_kwargs, standardise = _raw_kwargs(feature_kwargs)
+    standardise = standardise and source_features is None  # projected source features are already standardised
     sig_cache = {}  # frozenset(members) -> (feature_block_without_graph_id, n_nodes, n_edges)
     feature_columns = None
     all_blocks, table_rows = [], []
@@ -124,7 +148,7 @@ def khop_features_batched(
             if source_features is not None:
                 feats = sub.project_source_features(source_features)
             else:
-                feats = nxt.compute_node_features(sub, **feature_kwargs)
+                feats = nxt.compute_node_features(sub, **raw_kwargs)
             feature_columns = feats.feature_columns
             fdf = feats.features_df
             edge_counts = {g.graph_id: len(g.edges) for g in sub.graphs}
@@ -146,4 +170,7 @@ def khop_features_batched(
     features_df = features_df[cols].sort_values(["graph_id", "node_id"]).reset_index(drop=True)
     from NEExT.features import Features
 
-    return Features(features_df, feature_columns), pd.DataFrame(table_rows)
+    features = Features(features_df, feature_columns)
+    if standardise:
+        features.normalize("StandardScaler")
+    return features, pd.DataFrame(table_rows)

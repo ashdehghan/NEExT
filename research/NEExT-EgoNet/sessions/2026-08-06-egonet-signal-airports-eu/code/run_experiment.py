@@ -149,7 +149,7 @@ def main():
     # true labels); the walk family reuses those floor rows at plot time.
     # Majority is recorded for the ledger but stays off the figure.
     if cfg["family"] == "khop":
-        floor_rep = reps.get("egonet_k2_wass") or next(iter(reps.values()))
+        floor_rep = reps["egonet_k2_wass"] if "egonet_k2_wass" in reps else next(iter(reps.values()))
         if "egonet_k2_wass" in reps:
             results["permuted"] = permutation_floor("permuted", floor_rep, node_table, **eval_kwargs)
             results["majority"] = majority_floor(node_table, **eval_kwargs)

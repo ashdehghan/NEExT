@@ -2,7 +2,9 @@
 
 outputs/stats_shared_splits.csv — per (dataset, method, tag): mean/std macro-F1,
 accuracy, and paired tests over the 10 shared splits vs node_struct, vs the best
-bag, vs the method's own permutation floor (scipy ttest_rel + wilcoxon).
+bag, vs the method's own permutation floor (scipy ttest_rel + wilcoxon), plus the
+corrected resampled t-test (p_corr_*) and its Holm adjustment over the methods of
+one dataset (p_holm_*), which are the values the paper reports.
 
 outputs/stats_region_holdout.csv — per (dataset, method, buffer): lift over the
 paired floor on every B{B}_r{r} split, one-sample t vs 0, paired t vs the best
@@ -22,10 +24,14 @@ SESSION_ROOT = Path(__file__).resolve().parents[1]
 RESEARCH_ROOT = SESSION_ROOT.parents[1]
 sys.path.insert(0, str(SESSION_ROOT / "code"))
 
+sys.path.insert(0, str(RESEARCH_ROOT))
+
 import config as C  # noqa: E402
+from lib.nodeclass.stats import corrected_ttest, holm  # noqa: E402
 
 OUT = SESSION_ROOT / "outputs"
 SEP_DIR = RESEARCH_ROOT / "sessions" / "2026-08-13-leakage-control" / "outputs"
+SPLIT_RATIO = 0.3 / 0.7  # n_test / n_train of the shared stratified splits
 HOLDOUT_BUFFERS = {"amazon": [0, 2, 4], "roman": [0, 2, 4], "chameleon": [0, 2], "synth_b0": [0, 2, 4], "synth_b1": [0, 2, 4]}
 
 
@@ -77,10 +83,15 @@ def shared_split_stats(comb):
                     row[f"t_{name}"] = t
                     row[f"p_{name}"] = p
                     row[f"wilcoxon_p_{name}"] = w
+                    row[f"p_corr_{name}"] = corrected_ttest(f1 - ref, SPLIT_RATIO)["p"]
                 else:
-                    row[f"diff_{name}"] = row[f"t_{name}"] = row[f"p_{name}"] = row[f"wilcoxon_p_{name}"] = np.nan
+                    for col in ("diff", "t", "p", "wilcoxon_p", "p_corr"):
+                        row[f"{col}_{name}"] = np.nan
             rows.append(row)
-    return pd.DataFrame(rows)
+    out = pd.DataFrame(rows)
+    for name in ("node", "bestbag", "floor") if len(out) else ():
+        out[f"p_holm_{name}"] = out.groupby("dataset_key")[f"p_corr_{name}"].transform(lambda p: holm(p) if p.notna().all() else np.nan)
+    return out
 
 
 def _lifts(sep, method, tag, B):
