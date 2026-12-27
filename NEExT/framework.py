@@ -825,6 +825,8 @@ class NEExT:
         n_jobs: int = -1,
         parallel_backend: str = "process",
         holdout_size: Optional[float] = None,
+        scoring: str = "accuracy",
+        task: str = "auto",
     ) -> pd.DataFrame:
         """
         Compute feature importance for graph embeddings.
@@ -840,6 +842,11 @@ class NEExT:
             holdout_size: Optional fraction of graphs held out before selection. Selection
                 then uses only the remaining graphs, and the result gains a
                 ``heldout_performance`` column scored on the held-out graphs.
+            scoring: Classification metric for greedy selection and held-out scores,
+                "accuracy" (default) or "f1_macro"
+            task: "auto" (default), "classification" or "regression". Auto treats whole-number
+                labels as classes, including the float labels of ego-nets; pass "regression"
+                for whole-number targets such as counts
 
         Returns:
             pd.DataFrame: DataFrame containing feature importance results
@@ -856,6 +863,8 @@ class NEExT:
             n_jobs=n_jobs,
             parallel_backend=parallel_backend,
             holdout_size=holdout_size,
+            scoring=scoring,
+            task=task,
         )
 
         results_df = feature_importance.compute()

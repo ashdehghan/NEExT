@@ -1,5 +1,6 @@
 import copy
 import time
+import warnings
 from typing import List, Literal, Optional, Tuple
 
 import numpy as np
@@ -7,7 +8,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 from scipy.stats import wasserstein_distance
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-from sklearn.metrics import accuracy_score, mean_squared_error
+from sklearn.metrics import accuracy_score, f1_score, mean_squared_error
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 from tqdm import tqdm
@@ -33,6 +34,8 @@ class FeatureImportanceConfig(BaseModel):
     n_jobs: int = -1
     parallel_backend: Literal["process", "thread"] = "process"
     holdout_size: Optional[float] = Field(default=None, gt=0.0, lt=1.0)
+    scoring: Literal["accuracy", "f1_macro"] = "accuracy"
+    task: Literal["auto", "classification", "regression"] = "auto"
     unsupervised_nodes_per_graph: int = Field(default=50, ge=2)
     unsupervised_n_graphs: int = Field(default=200, ge=2)
     unsupervised_n_pairs: int = Field(default=1000, ge=2)
@@ -51,6 +54,15 @@ class FeatureImportance:
     ``heldout_performance`` column scores each prefix of the selected feature order
     on the held-out graphs, which are never used for selection. The embedding step
     is label-free and is computed over all graphs, as in the rest of NEExT.
+
+    For classification, ``scoring`` sets the metric of the greedy selection and of the
+    held-out scores: "accuracy" (default) or "f1_macro", which weighs all classes equally.
+    Regression always uses RMSE.
+
+    ``task`` says what the labels are. With "auto" (default), integer, boolean and text labels are
+    classes, and so are floats that are all whole numbers, which is how class labels arrive on
+    ego-nets; a warning says so. Other floats are regression targets. Pass "regression" for
+    whole-number targets such as counts.
 
     Attributes:
         graph_collection (GraphCollection): Collection of graphs to analyze
@@ -84,6 +96,8 @@ class FeatureImportance:
         unsupervised_nodes_per_graph: int = 50,
         unsupervised_n_graphs: int = 200,
         unsupervised_n_pairs: int = 1000,
+        scoring: str = "accuracy",
+        task: str = "auto",
     ):
         """Initialize the FeatureImportance analyzer."""
         self.config = FeatureImportanceConfig(
@@ -97,9 +111,12 @@ class FeatureImportance:
             unsupervised_nodes_per_graph=unsupervised_nodes_per_graph,
             unsupervised_n_graphs=unsupervised_n_graphs,
             unsupervised_n_pairs=unsupervised_n_pairs,
+            scoring=scoring,
+            task=task,
         )
         self.graph_collection = graph_collection
         self.features = features
+        self._classification: Optional[bool] = None
 
         # Define available algorithms
         self.available_algorithms = {
@@ -138,7 +155,27 @@ class FeatureImportance:
         return results
 
     def _is_classifier(self) -> bool:
-        return isinstance(self.graph_collection.graphs[0].graph_label, (int, np.integer))
+        if self._classification is None:
+            self._classification = self._detect_classification()
+        return self._classification
+
+    def _detect_classification(self) -> bool:
+        """Whether the labels are classes (see ``task`` in the class docstring)."""
+        if self.config.task != "auto":
+            return self.config.task == "classification"
+        labels = [graph.graph_label for graph in self.graph_collection.graphs if graph.graph_label is not None]
+        if not labels:
+            return False
+        if all(isinstance(label, (int, np.integer, np.bool_, str)) for label in labels):
+            return True
+        if all(isinstance(label, (int, float, np.integer, np.floating)) and float(label).is_integer() for label in labels):
+            warnings.warn(
+                "Graph labels are floats with whole values; treating them as classes. Pass task='regression' if they are numeric targets.",
+                UserWarning,
+                stacklevel=3,
+            )
+            return True
+        return False
 
     def _split_graph_ids(self) -> Tuple[List, List]:
         """Split graph IDs into selection (train) and held-out sets."""
@@ -178,7 +215,7 @@ class FeatureImportance:
 
         Names may be feature groups (``Features.feature_groups``), which contribute all their columns.
         For prefix j, an embedding of the prefix's column count is built from the first j names,
-        a model is fit on the training graphs only, and accuracy (classifier) or RMSE
+        a model is fit on the training graphs only, and ``scoring`` (classifier) or RMSE
         (regressor) is measured on the held-out graphs.
 
         Returns:
@@ -221,7 +258,11 @@ class FeatureImportance:
                 else:
                     model = RandomForestClassifier(n_estimators=100, random_state=self.config.random_state, n_jobs=1)
                 model.fit(train_df[emb_cols].to_numpy(), y_train)
-                scores.append(float(accuracy_score(y_test, model.predict(test_df[emb_cols].to_numpy()))))
+                predictions = model.predict(test_df[emb_cols].to_numpy())
+                if self.config.scoring == "f1_macro":
+                    scores.append(float(f1_score(y_test, predictions, average="macro")))
+                else:
+                    scores.append(float(accuracy_score(y_test, predictions)))
             else:
                 if XGBOOST_AVAILABLE:
                     model = XGBRegressor(random_state=self.config.random_state, n_jobs=1)
@@ -294,7 +335,7 @@ class FeatureImportance:
 
                 # Get performance metric
                 if results["model_type"] == "classifier":
-                    scores = results["accuracy"]  # Use all scores directly
+                    scores = results["f1_score" if self.config.scoring == "f1_macro" else "accuracy"]
                 else:
                     scores = [-score for score in results["rmse"]]  # Negative RMSE for maximization
 

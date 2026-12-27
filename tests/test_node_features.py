@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 
 from NEExT import NEExT
+from NEExT.embeddings.ring_embeddings import compute_ring_embeddings
 from NEExT.features import NodeFeatures
 
 
@@ -110,3 +111,48 @@ def test_patch_path_is_aligned_and_label_free():
             assert rows.loc[internal, "b"] == 10.0 - orig
     embeddings = nxt.compute_graph_embeddings(patches, features, embedding_algorithm="approx_wasserstein", embedding_dimension=2)
     assert len(embeddings.embeddings_df) == len(patches.graphs)
+
+
+@pytest.mark.parametrize("graph_type", ["igraph", "networkx"])
+def test_on_missing_skip_keeps_only_known_nodes(graph_type):
+    """A NaN in one requested column drops the node's row; the default leaves the row set unchanged."""
+    edges_df, nodes_df = attributed_graph()
+    nodes_df.loc[nodes_df["node_id"].isin([2, 5]), "b"] = np.nan
+    _, collection = load(edges_df, nodes_df, graph_type)
+    out = NodeFeatures(collection, feature_list=["a", "b"], normalize_features=False, on_missing="skip").compute().features_df
+    assert sorted(out["node_id"]) == [i for i in range(12) if i not in (2, 5)]
+    np.testing.assert_allclose(out["a"], out["node_id"])
+    only_a = NodeFeatures(collection, feature_list=["a"], normalize_features=False, on_missing="skip").compute().features_df
+    assert len(only_a) == 12  # b is not requested, so nothing is missing
+
+
+def test_on_missing_skip_covers_nodes_without_attributes_and_reports_an_empty_result():
+    _, collection = load(*attributed_graph())
+    del collection.graphs[0].node_attributes[4]
+    with pytest.raises(ValueError, match="have no attributes"):
+        NodeFeatures(collection, feature_list=["a"]).compute()
+    out = NodeFeatures(collection, feature_list=["a"], on_missing="skip").compute().features_df
+    assert 4 not in set(out["node_id"]) and len(out) == 11
+    with pytest.raises(ValueError, match="No node has all"):
+        NodeFeatures(collection, feature_list=["a", "zzz"], on_missing="skip").compute()
+
+
+def test_on_missing_skip_pools_the_known_members_of_each_ring():
+    """On a path with node 1 unknown: ring sizes count known members only, and the embedding follows their means."""
+    edges_df, nodes_df = attributed_graph()
+    nodes_df.loc[nodes_df["node_id"] == 1, ["a", "b"]] = np.nan
+    nxt, collection = load(edges_df, nodes_df)
+    egonets = nxt.compute_k_hop_egonets(collection, k_hop=1)
+    features = NodeFeatures(egonets, feature_list=["a"], normalize_features=False, on_missing="skip").compute()
+    out = compute_ring_embeddings(egonets, features, max_ring=1).embeddings_df
+    centre = {egonet.graph_id: egonet.original_node_id for egonet in egonets.graphs}
+    out = out.assign(centre=out["graph_id"].map(centre)).set_index("centre").sort_index()
+    neighbours = {v: [u for u in (v - 1, v + 1) if 0 <= u < 12 and u != 1] for v in range(12)}
+    assert out["ring0_size"].tolist() == [0 if v == 1 else 1 for v in range(12)]
+    assert out["ring1_size"].tolist() == [len(neighbours[v]) for v in range(12)]
+    known = [v for v in range(12) if neighbours[v]]
+    means = np.array([np.mean(neighbours[v]) for v in known])
+    # one feature: the block is a multiple of the ring mean
+    ratio = out.loc[known, "emb_0_ring1"].to_numpy() / means
+    np.testing.assert_allclose(ratio, ratio[0], rtol=1e-6)
+    assert out.loc[0, "emb_0_ring1"] == 0.0
